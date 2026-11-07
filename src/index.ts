@@ -11,6 +11,9 @@ import { logs } from "./commands/logs.ts";
 import { types } from "./commands/types.ts";
 import { email } from "./commands/email.ts";
 import { mcp } from "./commands/mcp.ts";
+import { backup } from "./commands/backup.ts";
+import { shutdown } from "./commands/shutdown.ts";
+import { restore } from "./commands/restore.ts";
 import { secretsList, secretsSet, secretsUnset } from "./commands/secrets.ts";
 import { checkForUpdate } from "./update-check.ts";
 import { bold, cyan, dim, fail } from "./util.ts";
@@ -174,6 +177,41 @@ const COMMANDS: Command[] = [
 		run: (a, v) => types(arg(a, 0, "assembly types <app>"), { out: str(v.out) }),
 	},
 	{
+		name: "backup",
+		aliases: ["export"],
+		group: "Apps",
+		usage: "assembly backup <app>",
+		summary: "Respaldo completo en tu máquina: datos, usuarios, archivos y llaves",
+		options: [["--out <carpeta>", "Dónde guardarlo (por defecto ~/assembly-backups/<app>-<fecha>)"]],
+		examples: ["assembly backup mi-app", "assembly backup mi-app --out ~/Drive/respaldos/mi-app"],
+		run: (a, v) => backup(arg(a, 0, "assembly backup <app>"), { out: str(v.out) }),
+	},
+	{
+		name: "shutdown",
+		group: "Apps",
+		usage: "assembly shutdown <app>",
+		summary: "Respalda la app en tu máquina y la apaga para que no cueste",
+		options: [
+			["--out <carpeta>", "Dónde guardar el respaldo (por defecto ~/assembly-backups/<app>-<fecha>)"],
+			["-y, --yes", "No pedir que escribas el nombre"],
+		],
+		examples: ["assembly shutdown mi-app", "assembly restore mi-app --from ~/assembly-backups/mi-app-20261106-1830   # para volver a subirla"],
+		run: (a, v) => shutdown(arg(a, 0, "assembly shutdown <app>"), { out: str(v.out), yes: !!v.yes }),
+	},
+	{
+		name: "restore",
+		group: "Apps",
+		usage: "assembly restore <app> --from <carpeta>",
+		summary: "Vuelve a subir una app apagada desde su respaldo",
+		options: [
+			["--from <carpeta>", "Carpeta del respaldo (la que dejó shutdown)"],
+			["--force", "Usar un respaldo distinto al del apagado"],
+			["-y, --yes", "No pedir confirmación"],
+		],
+		examples: ["assembly restore mi-app --from ~/assembly-backups/mi-app-20261106-1830"],
+		run: (a, v) => restore(arg(a, 0, "assembly restore <app> --from <carpeta>"), { from: str(v.from), force: !!v.force, yes: !!v.yes }),
+	},
+	{
 		name: "reset-owner",
 		group: "Apps",
 		usage: "assembly reset-owner <nombre>",
@@ -184,7 +222,7 @@ const COMMANDS: Command[] = [
 		name: "destroy",
 		group: "Apps",
 		usage: "assembly destroy <nombre>",
-		summary: "Elimina Cloud Run, Supabase y secretos; archiva el repo",
+		summary: "Elimina Cloud Run, Supabase y secretos sin respaldo; archiva el repo",
 		options: [["-y, --yes", "No pedir que escribas el nombre"]],
 		run: (a, v) => destroy(arg(a, 0, "assembly destroy <nombre>"), { yes: !!v.yes }),
 	},
@@ -251,6 +289,7 @@ try {
 			errors: { type: "boolean" },
 			limit: { type: "string" },
 			out: { type: "string" },
+			from: { type: "string" },
 		},
 	});
 } catch (e) {

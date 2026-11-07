@@ -26,8 +26,28 @@ repo y deja el `.env` listo. Si se interrumpe, vuelve a correrlo y retoma donde 
 | `assembly email <nombre>` | Activa el correo (invitaciones, restablecer contraseña, `sendEmail()`); reaplica plantillas |
 | `assembly types <nombre>` | Regenera `src/lib/types/database.ts` desde la base real (sin Docker) |
 | `assembly isolate <nombre>` | Mueve una app creada antes de v0.5 a sus propias identidades de GCP |
+| `assembly backup <nombre> [--out carpeta]` | Respaldo completo en tu máquina: tablas, usuarios (con sus contraseñas), archivos de Storage y llaves. No cambia nada |
+| `assembly shutdown <nombre>` | Respalda la app y la apaga para que no cueste: borra Supabase, Cloud Run y secretos y archiva el repo |
+| `assembly restore <nombre> --from <carpeta>` | Vuelve a subir una app apagada desde su respaldo (misma URL, mismos usuarios) |
 | `assembly reset-owner <nombre>` | Nueva contraseña temporal para el owner |
-| `assembly destroy <nombre>` | Elimina Cloud Run, Supabase y secretos; archiva el repo |
+| `assembly destroy <nombre>` | Elimina Cloud Run, Supabase y secretos sin respaldo; archiva el repo |
+
+## Apagar y volver a subir una app
+
+Supabase no permite pausar proyectos en plan Pro, así que apagar una app es respaldarla y borrar lo
+que cuesta:
+
+1. `assembly shutdown mi-app` cierra la app al público, guarda el respaldo en
+   `~/assembly-backups/mi-app-<fecha>/` y lo verifica. El servicio revisa que coincida fila por fila
+   con la base y solo entonces borra el proyecto de Supabase, el servicio de Cloud Run y los
+   secretos, y archiva el repo. Si algo falla antes de borrar, la app vuelve a abrirse.
+2. `assembly restore mi-app --from ~/assembly-backups/mi-app-<fecha>` crea un proyecto nuevo de
+   Supabase, corre las migraciones del repo, carga tablas, usuarios y archivos tal como estaban,
+   vuelve a poner las llaves y el correo, y despliega en la misma URL.
+
+El respaldo es una carpeta de archivos legibles (`manifest.json`, `db/*.ndjson`, `storage/`,
+`secrets.env`). Tiene datos personales y llaves: guárdalo en un lugar seguro y nunca en un repo.
+Las sesiones no se guardan (cada quien vuelve a iniciar sesión) y los agentes MCP se reconectan.
 
 Los comandos funcionan igual para personas y agentes: fuera de una terminal interactiva (agentes, CI)
 la salida es texto plano, sin animaciones, y `secrets set` lee el valor de stdin.

@@ -4,7 +4,8 @@ import * as p from "@clack/prompts";
 import { api, ApiError, type App } from "../api.ts";
 import { banner } from "../banner.ts";
 import { loadCredentials } from "../config.ts";
-import { bold, cyan, dim, exists, fail, green, handleError, hasCommand, red, run, sleep, unwrap, spinner } from "../util.ts";
+import { provision } from "../provision.ts";
+import { bold, cyan, dim, exists, fail, green, handleError, hasCommand, run, unwrap, spinner } from "../util.ts";
 import { printApp } from "./status.ts";
 
 export type CreateOptions = {
@@ -62,7 +63,9 @@ export async function create(slugArg: string | undefined, opts: CreateOptions) {
 			if (e instanceof ApiError && e.status === 404) return null;
 			handleError(e);
 		});
-		if (existing?.status === "provisioning") {
+		if (existing?.restoring) {
+			fail(`${slugArg} se está restaurando.`, `Sigue con: assembly restore ${slugArg} --from <carpeta del respaldo>`);
+		} else if (existing?.status === "provisioning") {
 			p.log.info(`Retomando ${bold(slugArg)} donde se quedó.`);
 			app = existing;
 		} else if (existing) {
@@ -181,7 +184,7 @@ export async function create(slugArg: string | undefined, opts: CreateOptions) {
 	}
 
 	// 4. Provision, then clone + .env
-	const { app: finished, ownerPassword } = await provision(app!);
+	const { app: finished, ownerPassword } = await provision(app!, { resume: `assembly create ${app!.slug}` });
 
 	if (opts.clone && finished.cloneUrl) {
 		const s = spinner();
@@ -214,62 +217,4 @@ export async function create(slugArg: string | undefined, opts: CreateOptions) {
 		? [`cd ${relative(process.cwd(), dir) || "."}`, "npm install", "npm run dev"]
 		: [`git clone ${finished.cloneUrl}`, `assembly env pull ${finished.slug}`];
 	p.outro(`${green("Listo.")} Siguientes pasos:\n\n${next.map((c) => `   ${dim("$")} ${c}`).join("\n")}\n\n   ${dim("Cada push a main migra y despliega solo.")}`);
-}
-
-const seconds = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)}s` : `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`);
-
-/** Drives the server-side state machine, one step per request. Ctrl+C is safe: re-run to resume. */
-async function provision(app: App) {
-	const s = spinner();
-	let ownerPassword: string | null | undefined;
-	const doneSteps = new Set(app.steps.filter((x) => x.status === "done").map((x) => x.name));
-	const current = (a: App) => a.steps.find((x) => x.status !== "done");
-	const total = app.steps.length;
-	const progress = (a: App) => dim(`[${a.steps.filter((x) => x.status === "done").length + 1}/${total}]`);
-	let stepStarted = Date.now();
-
-	process.once("SIGINT", () => {
-		s.stop(dim("Pausado"));
-		p.log.info(`Nada se perdió. Retoma con: ${cyan(`assembly create ${app.slug}`)}`);
-		process.exit(130);
-	});
-
-	for (const step of app.steps) if (step.status === "done") p.log.success(dim(step.label));
-	s.start(`${progress(app)} ${current(app)?.label ?? "Terminando"}`);
-
-	while (true) {
-		let res: { app: App; wait: number; error: string | null; ownerPassword?: string | null };
-		try {
-			res = await api(`/api/cli/apps/${app.slug}/advance`, { method: "POST" });
-		} catch (e) {
-			// Transient network/service errors: keep going
-			if (e instanceof ApiError && (e.status === 0 || e.status >= 500)) {
-				s.message(`${progress(app)} ${current(app)?.label} ${dim("· reintentando…")}`);
-				await sleep(5_000);
-				continue;
-			}
-			s.error("Error");
-			handleError(e);
-		}
-		app = res.app;
-		if (res.ownerPassword !== undefined) ownerPassword = res.ownerPassword;
-
-		for (const step of app.steps) {
-			if (step.status === "done" && !doneSteps.has(step.name)) {
-				doneSteps.add(step.name);
-				s.stop(`${step.label} ${dim(seconds(Date.now() - stepStarted))}`);
-				stepStarted = Date.now();
-				if (current(app)) s.start(`${progress(app)} ${current(app)!.label}`);
-			}
-		}
-
-		if (res.error) {
-			s.error(red(`${current(app)?.label ?? "Paso"}: ${res.error}`));
-			fail("Se detuvo en este paso.", `Corrige el problema y vuelve a correr: assembly create ${app.slug}`);
-		}
-		if (app.status === "ready") break;
-		s.message(`${progress(app)} ${current(app)?.label} ${dim(seconds(Date.now() - stepStarted))}`);
-		await sleep(res.wait * 1000);
-	}
-	return { app, ownerPassword };
 }

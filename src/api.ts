@@ -53,7 +53,7 @@ export type Step = { name: string; label: string; status: "pending" | "done" | "
 
 export type App = {
 	slug: string;
-	status: "provisioning" | "ready" | "destroyed";
+	status: "provisioning" | "ready" | "shutdown" | "destroyed";
 	url: string;
 	repoUrl: string | null;
 	cloneUrl: string | null;
@@ -62,6 +62,10 @@ export type App = {
 	deployRunUrl: string | null;
 	ownerEmail: string;
 	emailFrom: string | null;
+	/** Set when the app was turned off with `assembly shutdown` */
+	shutdown: { at: string; by: string; backupCreatedAt: string } | null;
+	/** True while `assembly restore` is bringing it back */
+	restoring: boolean;
 	company: string;
 	createdBy: string;
 	createdAt: string;
