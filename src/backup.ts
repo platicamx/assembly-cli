@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { chmod, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { api } from "./api.ts";
+import { api, ApiError } from "./api.ts";
 import { loadCredentials } from "./config.ts";
 import { VERSION } from "./version.ts";
 
@@ -154,6 +154,25 @@ async function pool<T>(items: T[], n: number, fn: (item: T) => Promise<void>) {
 
 const base = (slug: string) => `/api/cli/apps/${slug}/backup`;
 
+const transient = (e: unknown) => e instanceof ApiError && (e.status === 0 || e.status >= 500);
+
+/**
+ * Backup reads are safe to repeat, so a slow or failed answer from the service or
+ * Supabase is retried with backoff (3, 6, 12, 24 s) before giving up.
+ * `attempt` lets the caller ask for less on each retry.
+ */
+async function retrying<T>(fn: (attempt: number) => Promise<T>, progress: Progress, label: string): Promise<T> {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			return await fn(attempt);
+		} catch (e) {
+			if (attempt >= 4 || !transient(e)) throw e;
+			progress(`${label} · reintentando (${attempt + 1}/4)`);
+			await new Promise((r) => setTimeout(r, 3_000 * 2 ** attempt));
+		}
+	}
+}
+
 /**
  * Downloads a full backup of the app into `dir` (which must be new or empty)
  * and returns its summary. Doesn't change anything in the app.
@@ -162,6 +181,16 @@ export async function takeBackup(slug: string, dir: string, progress: Progress):
 	const root = resolve(dir);
 	const existing = await readdir(root).catch(() => null);
 	if (existing?.length) throw new Error(`La carpeta ${root} ya existe y no está vacía`);
+	try {
+		return await writeBackup(slug, root, progress);
+	} catch (e) {
+		// A half-written backup must never be mistaken for a good one
+		if (existing === null) await rm(root, { recursive: true, force: true });
+		throw e;
+	}
+}
+
+async function writeBackup(slug: string, root: string, progress: Progress): Promise<{ manifest: Manifest; summary: BackupSummary }> {
 	await mkdir(join(root, "db"), { recursive: true, mode: 0o700 });
 	await chmod(root, 0o700);
 	// Defense in depth if someone creates it inside a repo: never commit users or keys
@@ -170,7 +199,7 @@ export async function takeBackup(slug: string, dir: string, progress: Progress):
 	progress("Leyendo qué hay en la app");
 	const createdAt = new Date().toISOString();
 	const createdBy = (await loadCredentials())?.email ?? "desconocido";
-	const plan = await api<Plan>(base(slug));
+	const plan = await retrying(() => api<Plan>(base(slug)), progress, "Leyendo qué hay en la app");
 
 	// 1. Tables, page by page (the service returns at most ~4 MB per page)
 	const tables: TableEntry[] = [];
@@ -181,10 +210,16 @@ export async function takeBackup(slug: string, dir: string, progress: Progress):
 		let limit = 1000;
 		while (true) {
 			progress(`Tabla ${t.key} ${offset}/${t.rows}`);
-			const { rows, done } = await api<{ rows: string[]; done: boolean }>(base(slug), {
-				method: "POST",
-				body: { action: "rows", table: t.key, offset, limit },
-			});
+			const { rows, done } = await retrying(
+				(attempt) =>
+					api<{ rows: string[]; done: boolean }>(base(slug), {
+						method: "POST",
+						// Smaller pages after a failure
+						body: { action: "rows", table: t.key, offset, limit: attempt ? Math.max(50, limit >> attempt) : limit },
+					}),
+				progress,
+				`Tabla ${t.key} ${offset}/${t.rows}`
+			);
 			for (const row of rows) await out.write(row + "\n");
 			offset += rows.length;
 			if (done || !rows.length) break;
@@ -197,7 +232,11 @@ export async function takeBackup(slug: string, dir: string, progress: Progress):
 	// 2. Storage files, through short-lived signed URLs straight from Supabase
 	const objects: StoredObject[] = [];
 	for (let offset = 0; offset < plan.objects; ) {
-		const page = await api<{ objects: StoredObject[] }>(base(slug), { method: "POST", body: { action: "objects", offset, limit: 1000 } });
+		const page = await retrying(
+			() => api<{ objects: StoredObject[] }>(base(slug), { method: "POST", body: { action: "objects", offset, limit: 1000 } }),
+			progress,
+			"Lista de archivos"
+		);
 		if (!page.objects.length) break;
 		objects.push(...page.objects);
 		offset += page.objects.length;
@@ -210,10 +249,15 @@ export async function takeBackup(slug: string, dir: string, progress: Progress):
 	for (const [bucket, list] of byBucket) {
 		for (let i = 0; i < list.length; i += 100) {
 			const batch = list.slice(i, i + 100);
-			const { urls } = await api<{ urls: { name: string; url: string | null; error: string | null }[] }>(base(slug), {
-				method: "POST",
-				body: { action: "files", bucket, names: batch.map((o) => o.name) },
-			});
+			const { urls } = await retrying(
+				() =>
+					api<{ urls: { name: string; url: string | null; error: string | null }[] }>(base(slug), {
+						method: "POST",
+						body: { action: "files", bucket, names: batch.map((o) => o.name) },
+					}),
+				progress,
+				"Firmando descargas"
+			);
 			const urlOf = new Map(urls.map((u) => [u.name, u]));
 			await pool(batch, 4, async (o) => {
 				const signed = urlOf.get(o.name);
@@ -247,7 +291,11 @@ export async function takeBackup(slug: string, dir: string, progress: Progress):
 	let secretsFile: string | null = null;
 	if (plan.secrets.length) {
 		progress("Llaves de la app");
-		const { secrets } = await api<{ secrets: Record<string, string> }>(base(slug), { method: "POST", body: { action: "secrets" } });
+		const { secrets } = await retrying(
+			() => api<{ secrets: Record<string, string> }>(base(slug), { method: "POST", body: { action: "secrets" } }),
+			progress,
+			"Llaves de la app"
+		);
 		const lines = Object.entries(secrets).map(([k, v]) => `${k}=${JSON.stringify(v)}`);
 		secretsFile = "secrets.env";
 		await writeFile(join(root, secretsFile), `# ${slug}: llaves de la app al ${createdAt}. No las compartas.\n${lines.join("\n")}\n`, { mode: 0o600 });
