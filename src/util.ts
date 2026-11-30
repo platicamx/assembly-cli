@@ -56,11 +56,13 @@ export function hasCommand(cmd: string) {
 
 /** Opens a URL in the default browser without extra dependencies. */
 export function openBrowser(url: string) {
+	// Windows: not `cmd /c start`, because cmd treats every `&` in the URL as a
+	// command separator and the browser would only get the first query param.
 	const [cmd, args] =
 		process.platform === "darwin"
 			? ["open", [url]]
 			: process.platform === "win32"
-				? ["cmd", ["/c", "start", "", url]]
+				? ["rundll32", ["url.dll,FileProtocolHandler", url]]
 				: ["xdg-open", [url]];
 	const child = spawn(cmd, args, { stdio: "ignore", detached: true });
 	child.on("error", () => {});
